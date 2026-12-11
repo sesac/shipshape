@@ -42,17 +42,22 @@ apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
                -o Dpkg::Options::="--force-confdef" \
                -o Dpkg::Options::="--force-confold"
+# Ubuntu 24.04 renamed/dropped two packages (SOP-958): pick whichever name exists
+# so this works on both older AMIs and AMI-HFA-GOLDEN-UBUNTU-24.04.
+pkg() { local n p; for n in "$@"; do p="$(apt-cache policy "$n" 2>/dev/null)"; [[ "$p" =~ Candidate:\ [^\(] ]] && { echo "$n"; return 0; }; done; return 0; }
+LIBAIO_PKG="$(pkg libaio1 libaio1t64)"
+PIP_PKG="$(pkg python-pip python3-pip)"
 apt-get install -y \
         jq \
         rpm \
         htop \
-        libaio1 \
+        $LIBAIO_PKG \
         libpq-dev \
         libmysqlclient-dev \
         mysql-client \
         libgmp3-dev \
         wget \
-        python-pip \
+        $PIP_PKG \
         unzip \
         libwww-perl \
         libdatetime-perl \
@@ -110,14 +115,22 @@ for k in mpapis pkuczynski; do curl -fsSL "https://rvm.io/$k.asc" | sudo gpg2 --
 for fp in 409B6B1796C275462A1703113804BB82D39DC0E3 7D2BAF1CF37B13E2069D6956105BD0E739499BDB; do
   sudo gpg2 --list-keys "$fp" >/dev/null || { echo "FATAL: RVM signing key $fp missing" >&2; exit 1; }
 done
-curl -sSL "$RVM_INSTALLER_URL" | bash -s stable --ruby=2.5
-# gems pinned to the last releases that support Ruby 2.5: the latest bundler (>= 3.2),
-# dotenv (>= 3.0) and pry (via io-console >= 2.6) all fail to install here, which under
-# set -e (correctly) aborts provisioning.
-for gem_spec in "bundler 2.3.27" "dotenv 2.8.1" "pry 0.14.2"; do
-  read -r gem_name gem_version <<< "$gem_spec"
-  /usr/local/rvm/bin/rvm 2.5 do gem install "$gem_name" -v "$gem_version" --no-document
-done
+# Ruby 2.5 cannot compile against OpenSSL 3 (Ubuntu 24.04+). Apps there deploy with
+# `docker compose` only, so on 24.04+ a failed host Ruby is a warning, not a fatal error (SOP-958).
+. /etc/os-release
+if curl -sSL "$RVM_INSTALLER_URL" | bash -s stable --ruby=2.5; then
+  # gems pinned to the last releases that support Ruby 2.5: the latest bundler (>= 3.2),
+  # dotenv (>= 3.0) and pry (via io-console >= 2.6) all fail to install here, which under
+  # set -e (correctly) aborts provisioning.
+  for gem_spec in "bundler 2.3.27" "dotenv 2.8.1" "pry 0.14.2"; do
+    read -r gem_name gem_version <<< "$gem_spec"
+    /usr/local/rvm/bin/rvm 2.5 do gem install "$gem_name" -v "$gem_version" --no-document
+  done
+elif dpkg --compare-versions "${VERSION_ID:-0}" ge 24.04; then
+  echo "WARN: host Ruby 2.5 not installed on Ubuntu $VERSION_ID (OpenSSL 3); continuing" >&2
+else
+  exit 1
+fi
 usermod -aG rvm root
 usermod -aG rvm ubuntu
 
@@ -167,10 +180,13 @@ JSON
   -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
 
 
-# awscli
-curl "$AWSCLI_INSTALLER_URL" -o "awscli-bundle.zip"
-unzip awscli-bundle.zip
-./awscli-bundle/install -i /usr/local/aws -b /usr/local/bin/aws
+# awscli - the v1 bundle needs a `python` binary, which Ubuntu 24.04 lacks; the 24.04
+# golden AMI already ships aws-cli v2, so only install the bundle when there is no aws (SOP-958).
+if ! command -v aws >/dev/null 2>&1; then
+  curl "$AWSCLI_INSTALLER_URL" -o "awscli-bundle.zip"
+  unzip awscli-bundle.zip
+  ./awscli-bundle/install -i /usr/local/aws -b /usr/local/bin/aws
+fi
 
 # kernel headers (build dependency for native extensions)
 apt-get -y install "linux-headers-$(uname -r)"
