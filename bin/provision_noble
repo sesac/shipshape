@@ -33,6 +33,24 @@ if [ "$VERSION_CODENAME" != "noble" ]; then
   exit 1
 fi
 
+# Ubuntu's apt-daily / unattended-upgrades jobs run at first boot and hold the dpkg lock. Under
+# set -e, an apt-get that loses that race aborts provisioning before docker is installed, leaving
+# an InService host that runs nothing (SOP-621: EMAILER launches 11/08 and 11/30). Same wait as
+# bin/provision (shipshape#43): stop new runs and wait for any run in progress to finish. noble's
+# apt also honours DPkg::Lock::Timeout, passed as a second guard; dpkg -i gets the same wait.
+systemctl stop apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+apt_wait() {
+  local i
+  for i in $(seq 1 120); do
+    fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock >/dev/null 2>&1 || return 0
+    sleep 5
+  done
+  echo "FATAL: dpkg/apt lock still held after 10 minutes" >&2
+  return 1
+}
+apt-get() { apt_wait; command apt-get -o DPkg::Lock::Timeout=600 "$@"; }
+dpkg() { apt_wait; command dpkg "$@"; }
+
 # instance metadata (IMDSv2)
 imds() {
   local token
